@@ -188,7 +188,10 @@ EOF
 )"
 grep -Fq 'sub:list' <<<"$list_active_output"
 grep -Fq 'sub:update Brea' <<<"$list_active_output"
-! grep -Fq 'UNEXPECTED_SUDO' <<<"$list_active_output"
+if grep -Fq 'UNEXPECTED_SUDO' <<<"$list_active_output"; then
+    echo "proxy_list 在服务运行时不应调用 sudo。" >&2
+    exit 1
+fi
 
 list_inactive_output="$(
     zsh -fc '
