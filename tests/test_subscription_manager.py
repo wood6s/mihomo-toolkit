@@ -578,6 +578,167 @@ rules:
         with self.assertRaises(manager.ManagerError):
             manager.validate_label("bad\nlabel")
 
+    def test_provider_block_enforces_direct_proxy(self) -> None:
+        state = self.new_state("示例订阅")
+        rendered = manager.render_config(self.mixed_config(""), state)
+        provider_id = state["subscriptions"][0]["id"]
+        provider = manager.load_yaml(rendered)["proxy-providers"][provider_id]
+        self.assertEqual(provider["proxy"], "DIRECT")
+        self.assertEqual(provider["interval"], 86400)
+
+    def test_recovery_accepts_legacy_provider_without_proxy_and_upgrades_to_direct(self) -> None:
+        original, state = self.markerless_config(True)
+        provider_id = state["subscriptions"][0]["id"]
+        parsed = manager.load_yaml(original)
+        parsed["proxy-providers"][provider_id].pop("proxy")
+        legacy = yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+
+        recovered = manager.recover_managed_markers(legacy, state)
+        self.assertEqual(manager.load_yaml(recovered), parsed)
+        upgraded = manager.render_config(legacy, copy.deepcopy(state), state)
+        self.assertEqual(
+            manager.load_yaml(upgraded)["proxy-providers"][provider_id]["proxy"],
+            "DIRECT",
+        )
+
+        parsed["proxy-providers"][provider_id]["proxy"] = "代理选择"
+        tampered = yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False)
+        with self.assertRaisesRegex(manager.ManagerError, "旧订阅源.*不完全匹配"):
+            manager.recover_managed_markers(tampered, state)
+
+    def test_managed_names_excludes_existing_group(self) -> None:
+        state = {
+            "version": 1,
+            "existing_group": "默认代理",
+            "subscriptions": [
+                {
+                    "id": manager.subscription_id("Brea"),
+                    "label": "Brea",
+                    "url": "https://example.com/brea",
+                },
+                {
+                    "id": manager.subscription_id("VMISS"),
+                    "label": "VMISS",
+                    "url": "https://example.com/vmiss",
+                },
+            ],
+        }
+        output = io.StringIO()
+        with redirect_stdout(output):
+            manager.command_managed_names(state)
+        self.assertEqual(output.getvalue().splitlines(), ["Brea", "VMISS"])
+
+    def test_edit_updates_url_clears_cache_and_redacts_old_and_new_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            config = base / "config.yaml"
+            state_path = base / "state.json"
+            backup_dir = base / "backups"
+            cache_dir = base / "proxy_providers"
+            cache_dir.mkdir()
+
+            original = (REPO_ROOT / "config" / "config.example.yaml").read_text(encoding="utf-8")
+            state = self.new_state("VMISS")
+            state["subscriptions"][0]["url"] = "https://old.example/secret-old"
+            rendered = manager.render_config(original, state)
+            config.write_text(rendered, encoding="utf-8")
+            old_state_bytes = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            state_path.write_bytes(old_state_bytes)
+
+            provider_id = state["subscriptions"][0]["id"]
+            cache = cache_dir / f"{provider_id}.yaml"
+            cache.write_text("proxies: []\n", encoding="utf-8")
+
+            ok = SimpleNamespace(returncode=0, stdout="")
+            output = io.StringIO()
+            with (
+                mock.patch.object(manager, "CONFIG", config),
+                mock.patch.object(manager, "STATE", state_path),
+                mock.patch.object(manager, "BACKUP_DIR", backup_dir),
+                mock.patch.object(manager, "test_config") as validate,
+                mock.patch.object(manager.os, "chown"),
+                mock.patch.object(manager.subprocess, "run", return_value=ok),
+                mock.patch.object(manager.sys, "stdin", io.StringIO("https://new.example/secret-new\n")),
+                redirect_stdout(output),
+            ):
+                manager.command_edit("vmiss", rendered, state, old_state_bytes)
+
+            self.assertEqual(state["subscriptions"][0]["label"], "VMISS")
+            self.assertEqual(state["subscriptions"][0]["url"], "https://new.example/secret-new")
+            self.assertFalse(cache.exists())
+            updated_yaml = manager.load_yaml(config.read_text(encoding="utf-8"))
+            self.assertEqual(
+                updated_yaml["proxy-providers"][provider_id]["url"],
+                "https://new.example/secret-new",
+            )
+            self.assertEqual(updated_yaml["proxy-providers"][provider_id]["proxy"], "DIRECT")
+            self.assertCountEqual(
+                validate.call_args.args[1],
+                ["https://new.example/secret-new", "https://old.example/secret-old"],
+            )
+            self.assertIn("订阅地址已更新：VMISS", output.getvalue())
+            self.assertIn("已清除旧订阅缓存", output.getvalue())
+            self.assertNotIn("secret-", output.getvalue())
+
+    def test_edit_rolls_back_cache_when_restart_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            config = base / "config.yaml"
+            state_path = base / "state.json"
+            backup_dir = base / "backups"
+            cache_dir = base / "proxy_providers"
+            cache_dir.mkdir()
+
+            original = (REPO_ROOT / "config" / "config.example.yaml").read_text(encoding="utf-8")
+            state = self.new_state("VMISS")
+            rendered = manager.render_config(original, state)
+            config.write_text(rendered, encoding="utf-8")
+            old_state_bytes = (json.dumps(state, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            state_path.write_bytes(old_state_bytes)
+
+            provider_id = state["subscriptions"][0]["id"]
+            cache = cache_dir / f"{provider_id}.yaml"
+            cache.write_text("proxies:\n  - name: old-node\n", encoding="utf-8")
+
+            failed = SimpleNamespace(returncode=1, stdout="restart failed")
+            with (
+                mock.patch.object(manager, "CONFIG", config),
+                mock.patch.object(manager, "STATE", state_path),
+                mock.patch.object(manager, "BACKUP_DIR", backup_dir),
+                mock.patch.object(manager, "test_config"),
+                mock.patch.object(manager.os, "chown"),
+                mock.patch.object(manager.subprocess, "run", return_value=failed),
+                mock.patch.object(manager.sys, "stdin", io.StringIO("https://new.example/sub\n")),
+                self.assertRaisesRegex(manager.ManagerError, "已自动恢复原配置"),
+            ):
+                manager.command_edit("VMISS", rendered, copy.deepcopy(state), old_state_bytes)
+
+            self.assertEqual(config.read_text(encoding="utf-8"), rendered)
+            self.assertEqual(state_path.read_bytes(), old_state_bytes)
+            self.assertEqual(cache.read_text(encoding="utf-8"), "proxies:\n  - name: old-node\n")
+
+    def test_edit_rejects_existing_group_unknown_label_and_invalid_url(self) -> None:
+        state = {
+            "version": 1,
+            "existing_group": "默认代理",
+            "subscriptions": [
+                {
+                    "id": manager.subscription_id("Brea"),
+                    "label": "Brea",
+                    "url": "https://example.com/brea",
+                }
+            ],
+        }
+        with self.assertRaisesRegex(manager.ManagerError, "原有策略组"):
+            manager.command_edit("默认代理", "original", copy.deepcopy(state), None)
+        with self.assertRaisesRegex(manager.ManagerError, "没有找到该订阅"):
+            manager.command_edit("不存在", "original", copy.deepcopy(state), None)
+        with (
+            mock.patch.object(manager.sys, "stdin", io.StringIO("http://insecure.example/sub\n")),
+            self.assertRaisesRegex(manager.ManagerError, "HTTPS"),
+        ):
+            manager.command_edit("Brea", "original", copy.deepcopy(state), None)
+
 
 if __name__ == "__main__":
     unittest.main()

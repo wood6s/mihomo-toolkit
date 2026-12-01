@@ -10,7 +10,7 @@ trap 'rm -rf -- "$TEMP_DIR"' EXIT
 export XDG_CONFIG_HOME="$TEMP_DIR/config"
 export XDG_RUNTIME_DIR="$TEMP_DIR/runtime"
 unset HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy
-unset MIHOMO_HTTP_PROXY MIHOMO_SOCKS_PROXY MIHOMO_NO_PROXY MIHOMO_API MIHOMO_SECRET_FILE MIHOMO_REF MIHOMO_MODE
+unset MIHOMO_HTTP_PROXY MIHOMO_SOCKS_PROXY MIHOMO_NO_PROXY MIHOMO_API MIHOMO_SECRET_FILE MIHOMO_REF MIHOMO_MODE MIHOMO_SUB
 mkdir -p "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR"
 
 bash -n bin/mihomo-ref
@@ -119,14 +119,103 @@ menu_output="$(
 [[ "$(grep -Fxc '1) 默认代理' <<<"$menu_output")" -eq 1 ]]
 [[ "$(grep -Fxc '2) bw-month' <<<"$menu_output")" -eq 1 ]]
 grep -Fq 'removed:默认代理' <<<"$menu_output"
+
+edit_menu_output="$(
+    printf '2\nhttps://example.com/updated-sub\n' | zsh -fc '
+        sudo() {
+            [[ "$1" == "-v" ]] && return 0
+            [[ "$1" == "-n" ]] && shift
+            case "$2" in
+                managed-names)
+                    print -r -- "Brea"
+                    print -r -- "VMISS"
+                    ;;
+                edit)
+                    local body
+                    IFS= read -r body || true
+                    print -r -- "edited:$3:${#body}"
+                    ;;
+            esac
+        }
+        source shell/mihomo-control.zsh
+        MIHOMO_MANAGER=/bin/true
+        proxy_edit
+    ' 2>&1
+)"
+[[ "$(grep -Fxc '1) Brea' <<<"$edit_menu_output")" -eq 1 ]]
+[[ "$(grep -Fxc '2) VMISS' <<<"$edit_menu_output")" -eq 1 ]]
+grep -Fq 'edited:VMISS:31' <<<"$edit_menu_output"
+
+edit_named_output="$(
+    printf 'https://example.com/updated-brea\n' | zsh -fc '
+        sudo() {
+            [[ "$1" == "-v" ]] && return 0
+            [[ "$1" == "-n" ]] && shift
+            case "$2" in
+                managed-names)
+                    print -r -- "Brea"
+                    print -r -- "VMISS"
+                    ;;
+                edit)
+                    local body
+                    IFS= read -r body || true
+                    print -r -- "edited:$3:${#body}"
+                    ;;
+            esac
+        }
+        source shell/mihomo-control.zsh
+        MIHOMO_MANAGER=/bin/true
+        proxy_edit brea
+    ' 2>&1
+)"
+grep -Fq 'edited:Brea:32' <<<"$edit_named_output"
+
+list_active_output="$(
+    zsh -fc '
+        systemctl() { return 0; }
+        sudo() { print -r -- "UNEXPECTED_SUDO"; return 99; }
+        cat > "$XDG_RUNTIME_DIR/fake-sub" <<"EOF"
+#!/bin/sh
+echo "sub:$*"
+EOF
+        chmod +x "$XDG_RUNTIME_DIR/fake-sub"
+        source shell/mihomo-control.zsh
+        MIHOMO_SUB="$XDG_RUNTIME_DIR/fake-sub"
+        MIHOMO_MANAGER=/bin/true
+        proxy_list
+        proxy_update Brea
+    ' 2>&1
+)"
+grep -Fq 'sub:list' <<<"$list_active_output"
+grep -Fq 'sub:update Brea' <<<"$list_active_output"
+if grep -Fq 'UNEXPECTED_SUDO' <<<"$list_active_output"; then
+    echo "proxy_list 在服务运行时不应调用 sudo。" >&2
+    exit 1
+fi
+
+list_inactive_output="$(
+    zsh -fc '
+        systemctl() { return 3; }
+        sudo() { print -r -- "fallback:$2"; }
+        source shell/mihomo-control.zsh
+        MIHOMO_SUB=/bin/true
+        MIHOMO_MANAGER=/bin/true
+        proxy_list
+    ' 2>&1
+)"
+grep -Fq 'Mihomo 未运行' <<<"$list_inactive_output"
+grep -Fq 'fallback:list' <<<"$list_inactive_output"
+
 PYTHONPYCACHEPREFIX="$TEMP_DIR" python3 -m py_compile \
     bin/mihomo-global-proxy \
     bin/mihomo-mode \
+    bin/mihomo-sub \
     bin/mihomo_api.py \
     scripts/configure-user.py \
     sbin/mihomo-subscription-manager \
     tests/test_global_proxy.py \
     tests/test_mode.py \
+    tests/test_sub.py \
     tests/test_subscription_manager.py
 python3 -m unittest discover -s tests -v
 

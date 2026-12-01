@@ -18,6 +18,7 @@ typeset -g MIHOMO_REF="${MIHOMO_REF:-$HOME/.local/bin/mihomo-ref}"
 typeset -g MIHOMO_SELECT="${MIHOMO_SELECT:-$HOME/.local/bin/mihomo-select}"
 typeset -g MIHOMO_GLOBAL="${MIHOMO_GLOBAL:-$HOME/.local/bin/mihomo-global-proxy}"
 typeset -g MIHOMO_MODE="${MIHOMO_MODE:-$HOME/.local/bin/mihomo-mode}"
+typeset -g MIHOMO_SUB="${MIHOMO_SUB:-$HOME/.local/bin/mihomo-sub}"
 typeset -g MIHOMO_MANAGER="${MIHOMO_MANAGER:-/usr/local/sbin/mihomo-subscription-manager}"
 
 _mihomo_clear_environment() {
@@ -253,6 +254,88 @@ proxy_add() {
     return $result
 }
 
+proxy_edit() {
+    emulate -L zsh
+    local -a subscriptions
+    local selected selection names_output subscription_url item matched
+    local -i index selection_index match_count result
+    local manager="$MIHOMO_MANAGER"
+
+    [[ -x "$manager" ]] || {
+        echo "订阅管理程序尚未安装：$manager"
+        return 1
+    }
+    if (( $# > 1 )); then
+        echo "用法：proxy_edit [订阅名称]" >&2
+        return 2
+    fi
+
+    sudo -v || return 1
+    names_output="$(sudo -n "$manager" managed-names)" || return 1
+    if [[ -z "$names_output" ]]; then
+        echo "当前没有由本工具管理的订阅。"
+        return 0
+    fi
+    subscriptions=("${(@f)names_output}")
+
+    if (( $# == 1 )); then
+        selected="$1"
+        matched=""
+        match_count=0
+        for item in "${subscriptions[@]}"; do
+            if [[ "$item" == "$selected" ]]; then
+                matched="$item"
+                match_count=1
+                break
+            fi
+        done
+        if (( match_count == 0 )); then
+            for item in "${subscriptions[@]}"; do
+                if [[ "${(L)item}" == "${(L)selected}" ]]; then
+                    matched="$item"
+                    (( match_count++ ))
+                fi
+            done
+        fi
+        if (( match_count != 1 )); then
+            echo "未找到由本工具管理的订阅：$selected" >&2
+            return 1
+        fi
+        selected="$matched"
+    else
+        echo "请选择要更新地址的订阅："
+        PS3="输入订阅序号："
+        for (( index = 1; index <= ${#subscriptions}; index++ )); do
+            print -r -- "$index) ${subscriptions[index]}"
+        done
+        while true; do
+            read "selection?$PS3" || return 1
+            if [[ "$selection" == <-> ]]; then
+                selection_index="$selection"
+                if (( selection_index >= 1 && selection_index <= ${#subscriptions} )); then
+                    selected="${subscriptions[selection_index]}"
+                    break
+                fi
+            fi
+            echo "序号无效，请重新输入。"
+        done
+    fi
+
+    read -rs "subscription_url?新的 HTTPS 订阅地址（隐藏输入）："
+    echo
+    [[ -n "$subscription_url" ]] || {
+        echo "订阅地址不能为空。"
+        return 1
+    }
+
+    print -rn -- "$subscription_url" |
+        sudo -n "$manager" edit "$selected"
+    result=$?
+    subscription_url=''
+    unset subscription_url
+    return $result
+}
+
 proxy_remove() {
     emulate -L zsh
     local -a subscriptions
@@ -297,13 +380,38 @@ proxy_remove() {
     sudo -n "$manager" remove "$selected"
 }
 
+_mihomo_sub() {
+    MIHOMO_API="$MIHOMO_API" \
+        MIHOMO_SECRET_FILE="${MIHOMO_SECRET_FILE:-}" \
+        MIHOMO_ENTRY_GROUP="$MIHOMO_ENTRY_GROUP" \
+        MIHOMO_BASE_GROUP="$MIHOMO_BASE_GROUP" \
+        "$MIHOMO_SUB" "$@"
+}
+
 proxy_list() {
-    local manager="$MIHOMO_MANAGER"
-    [[ -x "$manager" ]] || {
-        echo "订阅管理程序尚未安装：$manager"
+    if [[ -x "$MIHOMO_SUB" ]] && systemctl is-active --quiet "$MIHOMO_SERVICE" 2>/dev/null; then
+        _mihomo_sub list
+        return $?
+    fi
+    if [[ -x "$MIHOMO_MANAGER" ]]; then
+        echo "提示：Mihomo 未运行，无法获取实时更新状态；以下为已保存的订阅列表：" >&2
+        sudo "$MIHOMO_MANAGER" list
+        return $?
+    fi
+    echo "订阅状态工具尚未安装：$MIHOMO_SUB" >&2
+    return 1
+}
+
+proxy_update() {
+    [[ -x "$MIHOMO_SUB" ]] || {
+        echo "订阅状态工具尚未安装：$MIHOMO_SUB"
         return 1
     }
-    sudo "$manager" list
+    if ! systemctl is-active --quiet "$MIHOMO_SERVICE" 2>/dev/null; then
+        echo "Mihomo 尚未启动，请先运行：proxy_on"
+        return 1
+    fi
+    _mihomo_sub update "$@"
 }
 
 proxy_status() {
@@ -370,8 +478,10 @@ proxy_check   测试当前终端代理的 HTTPS 连通性
 proxy_select  选择 Mihomo 策略组和代理节点
 proxy_mode [rule|global|direct]  查看或切换运行模式，GLOBAL 跟随 proxy_select
 proxy_add     隐藏输入并添加 HTTPS 订阅
+proxy_edit [订阅名称]  隐藏输入并更新已有订阅的 HTTPS 地址
 proxy_remove  交互选择并删除已添加的订阅
-proxy_list    列出已添加的订阅（不显示地址）
+proxy_list    查看订阅入口、更新时间、节点数与流量状态（不显示地址）
+proxy_update [订阅名称...]  立即刷新全部或指定 HTTP 订阅
 proxy_status  查看服务状态、使用终端数和当前终端代理状态
 proxy_users   列出当前登记使用代理的终端进程
 proxy_gc      清理异常退出终端留下的记录
