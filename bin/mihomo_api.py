@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -10,14 +11,50 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 
 DEFAULT_API = "http://127.0.0.1:9090"
+URL_PATTERN = re.compile(r"https?://[^\s\"'\\)]+")
 
 
 class ControllerError(Exception):
     pass
 
 
+class ControllerAuthError(ControllerError):
+    pass
+
+
 class ControllerNotFound(ControllerError):
     pass
+
+
+def redact_urls(text):
+    return URL_PATTERN.sub("<redacted-url>", text)
+
+
+def _error_detail(error):
+    if getattr(error, "fp", None) is None:
+        return ""
+    try:
+        raw = error.read(4096)
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        message = text
+    else:
+        if isinstance(parsed, dict) and isinstance(parsed.get("message"), str):
+            message = parsed["message"].strip()
+        else:
+            message = text
+    message = redact_urls(message)
+    if len(message) > 300:
+        message = message[:300] + "..."
+    return message
 
 
 def controller_secret(api):
@@ -48,14 +85,14 @@ class ControllerAPI:
         self.secret = controller_secret(self.api)
         self.opener = build_opener(ProxyHandler({}))
 
-    def request(self, method, path, payload=None):
+    def request(self, method, path, payload=None, timeout=5):
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         request = Request(self.api + path, data=data, method=method,
                           headers={"Content-Type": "application/json"})
         if self.secret:
             request.add_unredirected_header("Authorization", "Bearer " + self.secret)
         try:
-            with self.opener.open(request, timeout=5) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 body = response.read()
             result = json.loads(body) if body else {}
             if not isinstance(result, dict):
@@ -63,10 +100,17 @@ class ControllerAPI:
             return result
         except HTTPError as error:
             if error.code == 401:
-                raise ControllerError("Mihomo 控制接口认证失败（HTTP 401），请检查管理密钥文件。") from error
+                raise ControllerAuthError("Mihomo 控制接口认证失败（HTTP 401），请检查管理密钥文件。") from error
             failure = ControllerNotFound if error.code == 404 else ControllerError
+            detail = _error_detail(error)
+            if detail:
+                raise failure(f"Mihomo 控制接口 {method} {path} 返回 HTTP {error.code}：{detail}") from error
             raise failure(f"Mihomo 控制接口 {method} {path} 返回 HTTP {error.code}。") from error
-        except (URLError, OSError, TimeoutError) as error:
+        except TimeoutError as error:
+            raise ControllerError("等待 Mihomo 控制接口响应超时。") from error
+        except (URLError, OSError) as error:
+            if isinstance(error, URLError) and isinstance(error.reason, TimeoutError):
+                raise ControllerError("等待 Mihomo 控制接口响应超时。") from error
             raise ControllerError("无法连接 Mihomo 控制接口，请检查服务及 MIHOMO_API。") from error
         except (ValueError, UnicodeError) as error:
             raise ControllerError("Mihomo 控制接口返回的 JSON 无效。") from error

@@ -381,7 +381,6 @@ def provider_block(entries: list[dict]) -> str:
     lines = [BEGIN_PROVIDERS, "proxy-providers:"]
     for entry in entries:
         provider_id = entry["id"]
-        label = json.dumps(entry["label"], ensure_ascii=False)
         url = json.dumps(entry["url"], ensure_ascii=False)
         prefix = json.dumps(f"[{entry['label']}] ", ensure_ascii=False)
         lines.extend(
@@ -391,6 +390,7 @@ def provider_block(entries: list[dict]) -> str:
                 f"        url: {url}",
                 f"        path: ./proxy_providers/{provider_id}.yaml",
                 "        interval: 86400",
+                "        proxy: DIRECT",
                 "        health-check:",
                 "            enable: true",
                 "            url: https://www.gstatic.com/generate_204",
@@ -502,14 +502,19 @@ def recover_managed_markers(original: str, previous_state: dict) -> str:
     if restore_providers:
         providers = data.get("proxy-providers") or {}
         expected = load_yaml(provider_block(entries))["proxy-providers"]
-        if not isinstance(providers, dict) or any(
-            providers.get(name) != spec for name, spec in expected.items()
-        ):
+        if not isinstance(providers, dict):
             raise ManagerError("旧订阅源与已保存状态不完全匹配，不能自动恢复管理标记。")
+        matched: dict[str, dict] = {}
+        for name, spec in expected.items():
+            actual = providers.get(name)
+            legacy_spec = {k: v for k, v in spec.items() if k != "proxy"}
+            if actual not in (spec, legacy_spec):
+                raise ManagerError("旧订阅源与已保存状态不完全匹配，不能自动恢复管理标记。")
+            matched[name] = actual
         # Keep every external provider, even when it uses our name prefix.
         external = {name: spec for name, spec in providers.items() if name not in expected}
         block = "proxy-providers:\n  " + BEGIN_PROVIDERS + "\n"
-        block += textwrap.indent(yaml.safe_dump(expected, allow_unicode=True, sort_keys=False), "  ")
+        block += textwrap.indent(yaml.safe_dump(matched, allow_unicode=True, sort_keys=False), "  ")
         block += "  " + END_PROVIDERS + "\n"
         if external:
             block += textwrap.indent(yaml.safe_dump(external, allow_unicode=True, sort_keys=False), "  ")
@@ -738,13 +743,22 @@ def save_state(state_data: dict) -> None:
     write_atomic(STATE, payload, 0, 0, 0o600)
 
 
-def apply_change(old_text: str, old_state: bytes | None, state_data: dict) -> Path:
+def apply_change(
+    old_text: str,
+    old_state: bytes | None,
+    state_data: dict,
+    extra_secrets: list[str] | None = None,
+    reset_caches: list[Path] | None = None,
+) -> Path:
     config_stat = CONFIG.stat()
     previous_state = json.loads(old_state) if old_state is not None else None
     new_text = render_config(old_text, state_data, previous_state)
     secrets = [entry["url"] for entry in state_data.get("subscriptions") or []]
+    if extra_secrets:
+        secrets.extend(extra_secrets)
     test_config(new_text, secrets)
     config_backup, _ = backup_current()
+    saved_caches: list[tuple[Path, bytes, int, int, int]] = []
 
     try:
         write_atomic(
@@ -755,6 +769,19 @@ def apply_change(old_text: str, old_state: bytes | None, state_data: dict) -> Pa
             stat.S_IMODE(config_stat.st_mode),
         )
         save_state(state_data)
+        for cache_path in reset_caches or []:
+            if cache_path.is_file() and not cache_path.is_symlink():
+                cache_stat = cache_path.stat()
+                saved_caches.append(
+                    (
+                        cache_path,
+                        cache_path.read_bytes(),
+                        cache_stat.st_uid,
+                        cache_stat.st_gid,
+                        stat.S_IMODE(cache_stat.st_mode),
+                    )
+                )
+                cache_path.unlink(missing_ok=True)
         result = subprocess.run(
             [str(SYSTEMCTL), "restart", SERVICE],
             stdout=subprocess.PIPE,
@@ -783,6 +810,11 @@ def apply_change(old_text: str, old_state: bytes | None, state_data: dict) -> Pa
             STATE.unlink(missing_ok=True)
         else:
             write_atomic(STATE, old_state, 0, 0, 0o600)
+        for cache_path, cache_bytes, uid, gid, mode in saved_caches:
+            try:
+                write_atomic(cache_path, cache_bytes, uid, gid, mode)
+            except OSError:
+                pass
         subprocess.run(
             [str(SYSTEMCTL), "restart", SERVICE],
             stdout=subprocess.DEVNULL,
@@ -822,6 +854,11 @@ def command_list(state_data: dict, names_only: bool = False) -> None:
         print(f"  {index}. {label}")
 
 
+def command_managed_names(state_data: dict) -> None:
+    for entry in state_data.get("subscriptions") or []:
+        print(entry["label"])
+
+
 def command_add(label: str, old_text: str, state_data: dict, old_state: bytes | None) -> None:
     label = validate_label(label)
     if any(entry["label"].casefold() == label.casefold() for entry in state_data["subscriptions"]):
@@ -837,6 +874,41 @@ def command_add(label: str, old_text: str, state_data: dict, old_state: bytes | 
     print(f"订阅已添加：{label}")
     print(f"独立策略组：{label}")
     print(f"订阅总入口：{state_data['entry_group']}")
+    print(f"安全备份：{backup}")
+
+
+def command_edit(label: str, old_text: str, state_data: dict, old_state: bytes | None) -> None:
+    label = validate_label(label)
+    entries = state_data.get("subscriptions") or []
+    matches = [entry for entry in entries if entry["label"] == label]
+    if not matches:
+        matches = [entry for entry in entries if entry["label"].casefold() == label.casefold()]
+    if len(matches) != 1:
+        existing_group = state_data.get("existing_group") or state_data.get("target_group")
+        if existing_group and label.casefold() == existing_group.casefold():
+            raise ManagerError(
+                f"“{existing_group}”是原有策略组，不是由本工具管理的订阅，无法修改订阅地址。"
+            )
+        raise ManagerError("没有找到该订阅。")
+
+    target = matches[0]
+    raw = sys.stdin.read(8193)
+    url = validate_url(raw)
+    old_url = target["url"]
+    target["url"] = url
+
+    cache = CONFIG.parent / "proxy_providers" / f"{target['id']}.yaml"
+    had_cache = cache.is_file() and not cache.is_symlink()
+    backup = apply_change(
+        old_text,
+        old_state,
+        state_data,
+        extra_secrets=[old_url],
+        reset_caches=[cache],
+    )
+    print(f"订阅地址已更新：{target['label']}")
+    if had_cache:
+        print("已清除旧订阅缓存，Mihomo 将按新地址重新拉取。")
     print(f"安全备份：{backup}")
 
 
@@ -877,7 +949,7 @@ def command_remove(label: str, old_text: str, state_data: dict, old_state: bytes
 
 def command_migrate(old_text: str, state_data: dict, old_state: bytes | None) -> None:
     backup = apply_change(old_text, old_state, state_data)
-    print("订阅策略组已迁移为独立平级结构。")
+    print("受管订阅配置已更新为当前格式。")
     print(f"订阅总入口：{state_data['entry_group']}")
     print(f"安全备份：{backup}")
 
@@ -886,8 +958,12 @@ def main() -> int:
     require_root()
     if not CONFIG.is_file() or not MIHOMO.is_file():
         fail("找不到 Mihomo 配置或程序文件。")
-    if len(sys.argv) < 2 or sys.argv[1] not in {"add", "remove", "list", "names", "migrate"}:
-        fail("用法：mihomo-subscription-manager add|remove|list|names|migrate [订阅名称]", 2)
+    valid_commands = {"add", "edit", "remove", "list", "names", "managed-names", "migrate"}
+    if len(sys.argv) < 2 or sys.argv[1] not in valid_commands:
+        fail(
+            "用法：mihomo-subscription-manager add|edit|remove|list|names|managed-names|migrate [订阅名称]",
+            2,
+        )
 
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     with LOCK.open("a+") as lock_handle:
@@ -897,7 +973,12 @@ def main() -> int:
         state_data = load_state(old_text)
 
         command = sys.argv[1]
-        if command in {"list", "names", "remove"}:
+        if command == "managed-names":
+            if len(sys.argv) != 2:
+                fail("managed-names 不接受额外参数。", 2)
+            command_managed_names(state_data)
+            return 0
+        if command in {"list", "names", "remove", "edit"}:
             if not (
                 state_data.get("existing_group") or state_data.get("target_group")
             ):
@@ -909,17 +990,19 @@ def main() -> int:
                     state_data.setdefault("entry_group", "代理选择")
                 command_list(state_data, names_only=command == "names")
                 return 0
-            if command == "remove" and len(sys.argv) != 3:
-                fail("add/remove 必须提供订阅名称。", 2)
+            if len(sys.argv) != 3:
+                fail("add/edit/remove 必须提供订阅名称。", 2)
         if command == "migrate":
             if len(sys.argv) != 2:
                 fail("migrate 不接受额外参数。", 2)
             command_migrate(old_text, state_data, old_state)
             return 0
         if len(sys.argv) != 3:
-            fail("add/remove 必须提供订阅名称。", 2)
+            fail("add/edit/remove 必须提供订阅名称。", 2)
         if command == "add":
             command_add(sys.argv[2], old_text, state_data, old_state)
+        elif command == "edit":
+            command_edit(sys.argv[2], old_text, state_data, old_state)
         else:
             command_remove(sys.argv[2], old_text, state_data, old_state)
     return 0

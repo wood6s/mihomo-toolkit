@@ -70,8 +70,10 @@ source ~/.config/mihomo-control.zsh
 | `proxy_select` | 交互选择订阅与节点，GLOBAL 同步跟随 |
 | `proxy_mode [rule\|global\|direct]` | 查看或切换 Mihomo 当前运行模式 |
 | `proxy_add` | 隐藏输入并添加 HTTPS 订阅 |
+| `proxy_edit [订阅名称]` | 隐藏输入并更新已有受管订阅的 HTTPS 地址，同时清除旧缓存 |
 | `proxy_remove` | 删除由工具管理的订阅 |
-| `proxy_list` | 只列订阅名称，不显示 URL |
+| `proxy_list` | 查看订阅入口、上次更新时间、节点/可用数与流量状态（不显示 URL） |
+| `proxy_update [订阅名称...]` | 立即刷新全部或指定的 HTTP 订阅 |
 | `proxy_status` | 显示服务、默认代理、路由模式、GLOBAL 出口、终端登记和当前节点状态 |
 | `proxy_users` | 列出已登记的终端进程 |
 | `proxy_gc` | 清理异常退出留下的登记 |
@@ -80,6 +82,10 @@ source ~/.config/mihomo-control.zsh
 默认参数可在 `~/.config/mihomo-toolkit/env.zsh` 中覆盖。安装器首次运行时会从 [`config/env.zsh.example`](config/env.zsh.example) 创建该文件。尚未添加受管订阅时，选择命令会自动回退到示例配置中的 `默认代理`；首次 `proxy_add` 后使用总入口 `代理选择`。
 
 `proxy_add` 会保留配置中已有的 `proxy-providers`，仅在同一映射内添加带管理标记的新订阅源；删除订阅也只移除工具管理的条目。原有订阅源、注释和策略组的 `use` 引用会保留。名称或缓存路径冲突、重复 YAML 字段，以及无法安全处理的外部映射别名会停止操作并给出提示，避免覆盖现有配置。
+
+受管订阅源固定配置 `proxy: DIRECT` 直连拉取，避免 Mihomo 默认按规则将订阅刷新发往当前选中的代理节点，从而防止自建节点回环连接自身或节点失效时无法刷新订阅。已有旧版受管配置升级后，可执行 `sudo /usr/local/sbin/mihomo-subscription-manager migrate`（或下次 `proxy_add`/`proxy_edit`/`proxy_remove`）为其应用该配置。
+
+`proxy_list` 在 Mihomo 运行时直接通过控制接口读取并展示各订阅入口的上次更新时间、节点数/可用数与订阅流量/到期信息（超过 48 小时未更新会给出提示），不需 `sudo` 且不显示 URL；服务未运行时回退列出已保存的订阅名称。`proxy_update [订阅名称...]` 通过控制接口立即触发刷新并脱敏展示失败原因。`proxy_edit [订阅名称]` 可直接替换已有受管订阅的 HTTPS 地址并清除旧缓存，重启后立即按新地址拉取；其他 Shell 也可执行 `~/.local/bin/mihomo-sub list|update [订阅名称...]`。
 
 若配置重新排版导致管理标记丢失，工具会用已保存的订阅状态严格核对旧订阅源和策略组，再恢复标记。恢复过程可能规范化对应配置段的排版与注释，但会验证配置值不变，并继续经过 Mihomo 校验、备份和失败回滚；记录缺失或内容不匹配时停止操作，不根据名称前缀猜测归属。
 
@@ -126,7 +132,7 @@ proxy_mode direct    # 所有进入 Mihomo 的流量直连
 路由模式通过控制接口即时修改，不改写 `/etc/mihomo/config.yaml`。重启或重载服务后的模式以配置文件中的 `mode` 为准。
 其他 Shell 可通过 `~/.local/bin/mihomo-mode [rule|global|direct]` 使用同一功能；支持 `MIHOMO_API`、`MIHOMO_ENTRY_GROUP`、`MIHOMO_BASE_GROUP` 环境变量。
 
-如果管理端口设置了 `secret`，将同一密钥单独存为一行，并将文件权限设为 `600`。访问默认管理地址 `http://127.0.0.1:9090` 时，`proxy_select`、`proxy_mode` 和 `proxy_status` 会自动读取 `${XDG_CONFIG_HOME:-$HOME/.config}/mihomo/secret`。默认文件缺失时按无密钥配置连接。使用其他管理地址或密钥路径时，在 `env.zsh` 中将 `MIHOMO_SECRET_FILE` 指向对应文件。
+如果管理端口设置了 `secret`，将同一密钥单独存为一行，并将文件权限设为 `600`。访问默认管理地址 `http://127.0.0.1:9090` 时，`proxy_select`、`proxy_mode`、`proxy_list`、`proxy_update` 和 `proxy_status` 会自动读取 `${XDG_CONFIG_HOME:-$HOME/.config}/mihomo/secret`。默认文件缺失时按无密钥配置连接。使用其他管理地址或密钥路径时，在 `env.zsh` 中将 `MIHOMO_SECRET_FILE` 指向对应文件。
 
 ## 验证
 

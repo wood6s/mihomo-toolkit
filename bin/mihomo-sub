@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""Inspect Mihomo proxy provider status and trigger immediate subscription updates."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import os
+import re
+import sys
+from urllib.parse import quote
+
+from mihomo_api import (
+    DEFAULT_API,
+    ControllerAPI,
+    ControllerAuthError,
+    ControllerError,
+)
+
+
+ID_PREFIX = "managed_sub_"
+BUILTIN_PROXIES = frozenset({"DIRECT", "REJECT", "REJECT-DROP", "PASS"})
+STALE_SECONDS = 48 * 3600
+DEFAULT_UPDATE_TIMEOUT = 30.0
+FRACTION_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def subscription_id(label: str) -> str:
+    digest = hashlib.sha256(label.encode("utf-8")).hexdigest()[:16]
+    return f"{ID_PREFIX}{digest}"
+
+
+def parse_rfc3339(raw: str | None) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = FRACTION_RE.sub(r"\1", text)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.year <= 1:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def format_relative_age(delta_seconds: float) -> str:
+    if delta_seconds < 60:
+        return "刚刚"
+    if delta_seconds < 3600:
+        return f"{int(delta_seconds // 60)} 分钟前"
+    if delta_seconds < 86400:
+        return f"{int(delta_seconds // 3600)} 小时前"
+    return f"{int(delta_seconds // 86400)} 天前"
+
+
+def format_updated_at(raw: str | None, now: datetime | None = None) -> str:
+    dt = parse_rfc3339(raw)
+    if dt is None:
+        return "尚未更新"
+    current = now if now is not None else datetime.now().astimezone()
+    if current.tzinfo is None:
+        current = current.astimezone()
+    local_dt = dt.astimezone(current.tzinfo)
+    stamp = local_dt.strftime("%Y-%m-%d %H:%M")
+    delta = (current - dt).total_seconds()
+    if delta < 0:
+        return stamp
+    age = format_relative_age(delta)
+    if delta >= STALE_SECONDS:
+        return f"{stamp}（{age}，长期未更新）"
+    return f"{stamp}（{age}）"
+
+
+def format_bytes(value: float) -> str:
+    units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
+    size = float(max(value, 0))
+    for unit in units:
+        if size < 1024.0 or unit == units[-1]:
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return f"{size:.1f} PiB"
+
+
+def _num(mapping: dict, *keys: str) -> float:
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value)
+    return 0.0
+
+
+def format_subscription_info(info: dict | None, now: datetime | None = None) -> str:
+    if not isinstance(info, dict):
+        return ""
+    parts: list[str] = []
+    total = _num(info, "Total", "total")
+    if total > 0:
+        used = _num(info, "Upload", "upload") + _num(info, "Download", "download")
+        parts.append(f"流量：{format_bytes(used)} / {format_bytes(total)}")
+    expire = _num(info, "Expire", "expire")
+    if expire > 0:
+        current = now if now is not None else datetime.now().astimezone()
+        if current.tzinfo is None:
+            current = current.astimezone()
+        try:
+            expire_dt = datetime.fromtimestamp(expire, tz=timezone.utc).astimezone(current.tzinfo)
+        except (OverflowError, OSError, ValueError):
+            expire_dt = None
+        if expire_dt is not None:
+            expire_text = expire_dt.strftime("%Y-%m-%d")
+            if expire_dt < current:
+                expire_text += "（已到期）"
+            parts.append(f"到期：{expire_text}")
+    return "  ".join(parts)
+
+
+def format_node_summary(provider_info: dict) -> str:
+    proxies = provider_info.get("proxies") or []
+    if not isinstance(proxies, list) or not proxies:
+        return "节点 0"
+    total = len(proxies)
+    tested = any(
+        isinstance(proxy, dict) and bool(proxy.get("history"))
+        for proxy in proxies
+    )
+    if not tested:
+        return f"节点 {total}（未测活）"
+    alive = sum(
+        1 for proxy in proxies
+        if isinstance(proxy, dict) and bool(proxy.get("alive"))
+    )
+    return f"节点 {total}，可用 {alive}"
+
+
+def is_http_provider(info: object) -> bool:
+    return isinstance(info, dict) and str(info.get("vehicleType") or "").upper() == "HTTP"
+
+
+class SubClient(ControllerAPI):
+    def __init__(
+        self,
+        api: str,
+        entry_group: str,
+        base_group: str,
+        update_timeout: float = DEFAULT_UPDATE_TIMEOUT,
+    ) -> None:
+        super().__init__(api)
+        self.entry_group = entry_group
+        self.base_group = base_group
+        self.update_timeout = update_timeout
+
+    def providers(self) -> dict[str, dict]:
+        data = self.request("GET", "/providers/proxies")
+        providers = data.get("providers")
+        if not isinstance(providers, dict):
+            raise ControllerError("无法读取 Mihomo 订阅源状态。")
+        return providers
+
+    def snapshot(self) -> tuple[dict, list[dict], list[dict]]:
+        entry = self.get_group(self.entry_group, self.base_group)
+        providers = self.providers()
+        all_labels = [
+            label for label in (entry.get("all") or [])
+            if isinstance(label, str)
+        ]
+        current_choice = entry.get("now")
+        matched_provider_ids: set[str] = set()
+        items: list[dict] = []
+
+        for label in all_labels:
+            managed_id = subscription_id(label)
+            if managed_id in providers and is_http_provider(providers[managed_id]):
+                matched_provider_ids.add(managed_id)
+                items.append({
+                    "kind": "http",
+                    "label": label,
+                    "provider_id": managed_id,
+                    "info": providers[managed_id],
+                    "current": label == current_choice,
+                })
+            elif label in providers and is_http_provider(providers[label]):
+                matched_provider_ids.add(label)
+                items.append({
+                    "kind": "http",
+                    "label": label,
+                    "provider_id": label,
+                    "info": providers[label],
+                    "current": label == current_choice,
+                })
+            elif label in BUILTIN_PROXIES:
+                items.append({
+                    "kind": "builtin",
+                    "label": label,
+                    "current": label == current_choice,
+                })
+            else:
+                items.append({
+                    "kind": "static",
+                    "label": label,
+                    "current": label == current_choice,
+                })
+
+        extra_http = [
+            {
+                "kind": "http",
+                "label": name,
+                "provider_id": name,
+                "info": info,
+                "current": False,
+            }
+            for name, info in sorted(providers.items())
+            if name not in matched_provider_ids and is_http_provider(info)
+        ]
+        return entry, items, extra_http
+
+    def list_subscriptions(self, now: datetime | None = None) -> None:
+        entry, items, extra_http = self.snapshot()
+        entry_name = entry.get("name") or self.entry_group
+        current_choice = entry.get("now")
+        if isinstance(current_choice, str) and current_choice:
+            print(f"订阅总入口：{entry_name}（当前：{current_choice}）")
+        else:
+            print(f"订阅总入口：{entry_name}")
+
+        if not items or (len(items) == 1 and items[0]["label"] == "DIRECT"):
+            print("代理入口：无（使用 DIRECT）")
+        else:
+            for index, item in enumerate(items, 1):
+                tag = " [当前]" if item["current"] else ""
+                if item["kind"] == "http":
+                    info = item["info"]
+                    summary = format_node_summary(info)
+                    print(f"  {index}. {item['label']}{tag}（HTTP 订阅，{summary}）")
+                    print(f"     上次更新：{format_updated_at(info.get('updatedAt'), now=now)}")
+                    sub_info = format_subscription_info(info.get("subscriptionInfo"), now=now)
+                    if sub_info:
+                        print(f"     {sub_info}")
+                elif item["kind"] == "builtin":
+                    print(f"  {index}. {item['label']}{tag}（内置出口）")
+                else:
+                    print(f"  {index}. {item['label']}{tag}（原有策略组）")
+
+        if extra_http:
+            print("其他 HTTP 订阅源：")
+            for item in extra_http:
+                info = item["info"]
+                summary = format_node_summary(info)
+                print(f"  - {item['label']}（{summary}）")
+                print(f"    上次更新：{format_updated_at(info.get('updatedAt'), now=now)}")
+                sub_info = format_subscription_info(info.get("subscriptionInfo"), now=now)
+                if sub_info:
+                    print(f"    {sub_info}")
+
+    def _resolve_targets(
+        self,
+        requested: list[str],
+        items: list[dict],
+        extra_http: list[dict],
+    ) -> list[dict]:
+        http_items = [item for item in items if item["kind"] == "http"] + extra_http
+        non_http_labels = [item["label"] for item in items if item["kind"] != "http"]
+
+        if not requested:
+            return http_items
+
+        selected: list[dict] = []
+        seen_ids: set[str] = set()
+        for raw in requested:
+            name = raw.strip()
+            exact = [
+                item for item in http_items
+                if item["label"] == name or item["provider_id"] == name
+            ]
+            if len(exact) == 1:
+                match = exact[0]
+            else:
+                folded = name.casefold()
+                ci_matches = [
+                    item for item in http_items
+                    if item["label"].casefold() == folded
+                    or item["provider_id"].casefold() == folded
+                ]
+                if len(ci_matches) == 1:
+                    match = ci_matches[0]
+                elif len(ci_matches) > 1:
+                    names = "、".join(item["label"] for item in ci_matches)
+                    raise ControllerError(f"订阅名称“{name}”存在多个匹配：{names}。")
+                else:
+                    static_match = next(
+                        (label for label in non_http_labels if label.casefold() == folded),
+                        None,
+                    )
+                    if static_match is not None:
+                        raise ControllerError(f"“{static_match}”不是 HTTP 订阅，无需刷新。")
+                    raise ControllerError(f"找不到订阅：{name}")
+
+            if match["provider_id"] not in seen_ids:
+                seen_ids.add(match["provider_id"])
+                selected.append(match)
+        return selected
+
+    def update_subscriptions(
+        self,
+        targets: list[str] | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        _, items, extra_http = self.snapshot()
+        selected = self._resolve_targets(targets or [], items, extra_http)
+        if not selected:
+            print("当前没有可刷新的 HTTP 订阅。")
+            return 0
+
+        succeeded = 0
+        failed = 0
+        for item in selected:
+            label = item["label"]
+            provider_id = item["provider_id"]
+            try:
+                self.request(
+                    "PUT",
+                    "/providers/proxies/" + quote(provider_id, safe=""),
+                    timeout=self.update_timeout,
+                )
+            except ControllerAuthError:
+                raise
+            except ControllerError as error:
+                failed += 1
+                print(f"[失败] {label}：{error}", file=sys.stderr)
+                continue
+
+            succeeded += 1
+            refreshed = self.providers().get(provider_id) or item["info"]
+            summary = format_node_summary(refreshed)
+            updated = format_updated_at(refreshed.get("updatedAt"), now=now)
+            print(f"[成功] {label}：{summary}，上次更新：{updated}")
+
+        if len(selected) > 1:
+            print(f"刷新完成：成功 {succeeded} 个，失败 {failed} 个。")
+        return 0 if failed == 0 else 1
+
+
+def parse_timeout() -> float:
+    raw = os.environ.get("MIHOMO_UPDATE_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_UPDATE_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ControllerError("MIHOMO_UPDATE_TIMEOUT 必须是正数。") from exc
+    if value <= 0:
+        raise ControllerError("MIHOMO_UPDATE_TIMEOUT 必须是正数。")
+    return value
+
+
+def main(args: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if args is None else list(args)
+    if not arguments or arguments in (["-h"], ["--help"]):
+        print("用法：mihomo-sub list | update [订阅名称...]")
+        return 0 if arguments else 2
+
+    command = arguments[0]
+    if command == "list" and len(arguments) != 1:
+        print("用法：mihomo-sub list", file=sys.stderr)
+        return 2
+    if command not in ("list", "update"):
+        print("用法：mihomo-sub list | update [订阅名称...]", file=sys.stderr)
+        return 2
+
+    try:
+        client = SubClient(
+            os.environ.get("MIHOMO_API") or DEFAULT_API,
+            os.environ.get("MIHOMO_ENTRY_GROUP") or "代理选择",
+            os.environ.get("MIHOMO_BASE_GROUP") or "默认代理",
+            update_timeout=parse_timeout(),
+        )
+        if command == "list":
+            client.list_subscriptions()
+            return 0
+        return client.update_subscriptions(arguments[1:])
+    except ControllerError as error:
+        print(f"订阅操作失败：{error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -78,6 +78,8 @@ runuser -u "$TARGET_USER" -- install -m 0755 \
 runuser -u "$TARGET_USER" -- install -m 0755 \
     "$REPO_ROOT/bin/mihomo-mode" "$TARGET_HOME/.local/bin/mihomo-mode"
 runuser -u "$TARGET_USER" -- install -m 0755 \
+    "$REPO_ROOT/bin/mihomo-sub" "$TARGET_HOME/.local/bin/mihomo-sub"
+runuser -u "$TARGET_USER" -- install -m 0755 \
     "$REPO_ROOT/bin/mihomo-global-proxy" "$TARGET_HOME/.local/bin/mihomo-global-proxy"
 if [[ -f "$REPO_ROOT/VERSION" ]]; then
     runuser -u "$TARGET_USER" -- install -m 0644 \
@@ -125,3 +127,10 @@ echo "随后可运行：proxy_help"
 runuser -u "$TARGET_USER" -- env HOME="$TARGET_HOME" \
     "$TARGET_HOME/.local/bin/mihomo-global-proxy" --version
 echo "配置有效节点后，运行 proxy_global_on 可持久开启默认代理。升级安装保留已有开关状态。"
+if [[ -f /etc/mihomo/.managed-subscriptions.json && -f /etc/mihomo/config.yaml ]] && \
+    grep -Fq '# BEGIN MIHOMO MANAGED SUBSCRIPTIONS' /etc/mihomo/config.yaml && \
+    ! sed -n '/# BEGIN MIHOMO MANAGED SUBSCRIPTIONS/,/# END MIHOMO MANAGED SUBSCRIPTIONS/p' \
+        /etc/mihomo/config.yaml | grep -Fq 'proxy: DIRECT'; then
+    echo "提示：检测到旧版受管订阅配置；请运行以下命令启用直连刷新："
+    echo "  sudo /usr/local/sbin/mihomo-subscription-manager migrate"
+fi
